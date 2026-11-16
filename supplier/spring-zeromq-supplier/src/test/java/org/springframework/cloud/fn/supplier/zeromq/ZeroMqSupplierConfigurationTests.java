@@ -16,8 +16,12 @@
 
 package org.springframework.cloud.fn.supplier.zeromq;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 import org.assertj.core.api.InstanceOfAssertFactories;
@@ -28,12 +32,14 @@ import org.zeromq.SocketType;
 import org.zeromq.ZContext;
 import org.zeromq.ZFrame;
 import org.zeromq.ZMQ;
+import org.zeromq.ZMonitor;
 import org.zeromq.ZMsg;
 import reactor.core.publisher.Flux;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Bean;
 import org.springframework.messaging.Message;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -46,7 +52,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * @author Artem Bilan
  * @since 3.1.0
  */
-@SpringBootTest(properties = { "zeromq.supplier.topics=test-topic" })
+@SpringBootTest(properties = { "zeromq.supplier.topics=test-topic",
+		"logging.level.org.springframework.integration.zeromq=DEBUG" })
 @DirtiesContext
 public class ZeroMqSupplierConfigurationTests {
 
@@ -54,16 +61,21 @@ public class ZeroMqSupplierConfigurationTests {
 
 	private static ZMQ.Socket socket;
 
+	private static ZMonitor socketMonitor;
+
 	private static int bindPort;
 
 	@Autowired
 	Supplier<Flux<Message<?>>> subject;
 
+	@Autowired
+	ZeroMqSourceTestApplication testApplication;
+
 	@BeforeAll
 	static void setup() {
-
 		socket = CONTEXT.createSocket(SocketType.XPUB);
 		socket.setReceiveTimeOut(30_000);
+		socketMonitor = monitor(CONTEXT, socket);
 		bindPort = socket.bindToRandomPort("tcp://*");
 	}
 
@@ -74,6 +86,7 @@ public class ZeroMqSupplierConfigurationTests {
 
 	@AfterAll
 	static void tearDown() {
+		socketMonitor.close();
 		socket.close();
 		CONTEXT.close();
 	}
@@ -85,7 +98,7 @@ public class ZeroMqSupplierConfigurationTests {
 		// XPUB emits the subscription frame once the SUB is connected and subscribed,
 		// so a single publish afterward is not lost to the "slow joiner"
 		byte[] subscription = socket.recv();
-		assertThat(subscription).as("The SUB socket has not subscribed").isNotNull();
+		assertThat(subscription).as(() -> diagnostics()).isNotNull();
 		assertThat(subscription[0]).isEqualTo((byte) 1);
 		assertThat(new String(subscription, 1, subscription.length - 1, ZMQ.CHARSET)).isEqualTo("test-topic");
 
@@ -98,8 +111,47 @@ public class ZeroMqSupplierConfigurationTests {
 			.isEqualTo("test".getBytes(ZMQ.CHARSET));
 	}
 
+	private String diagnostics() {
+		ZeroMqSourceTestApplication app = this.testApplication;
+		boolean subSocketConfigured = app.subSocketConfigured.getCount() == 0;
+		return """
+				The SUB socket has not subscribed.
+				SUB socket configured: %s (on thread: %s)
+				SUB socket events: %s
+				XPUB socket events: %s""".formatted(subSocketConfigured, app.subSocketThread,
+				subSocketConfigured ? drainEvents(app.subSocketMonitor) : "n/a", drainEvents(socketMonitor));
+	}
+
+	private static ZMonitor monitor(ZContext context, ZMQ.Socket socketToMonitor) {
+		return new ZMonitor(context, socketToMonitor).add(ZMonitor.Event.ALL).start();
+	}
+
+	private static List<String> drainEvents(ZMonitor monitor) {
+		List<String> events = new ArrayList<>();
+		ZMonitor.ZEvent event;
+		while ((event = monitor.nextEvent(false)) != null) {
+			events.add(event.toString());
+		}
+		return events;
+	}
+
 	@SpringBootApplication
 	public static class ZeroMqSourceTestApplication {
+
+		final CountDownLatch subSocketConfigured = new CountDownLatch(1);
+
+		volatile String subSocketThread;
+
+		volatile ZMonitor subSocketMonitor;
+
+		@Bean
+		Consumer<ZMQ.Socket> socketConfigurer(ZContext zContext) {
+			return (subSocket) -> {
+				this.subSocketThread = Thread.currentThread().getName();
+				this.subSocketMonitor = monitor(zContext, subSocket);
+				this.subSocketConfigured.countDown();
+			};
+		}
 
 	}
 
