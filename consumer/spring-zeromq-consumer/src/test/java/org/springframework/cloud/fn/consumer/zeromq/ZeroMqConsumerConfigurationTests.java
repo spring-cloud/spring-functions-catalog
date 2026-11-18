@@ -17,6 +17,10 @@
 package org.springframework.cloud.fn.consumer.zeromq;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.AfterAll;
@@ -25,12 +29,14 @@ import org.junit.jupiter.api.Test;
 import org.zeromq.SocketType;
 import org.zeromq.ZContext;
 import org.zeromq.ZMQ;
+import org.zeromq.ZMonitor;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Bean;
 import org.springframework.messaging.Message;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.test.annotation.DirtiesContext;
@@ -44,7 +50,8 @@ import static org.awaitility.Awaitility.await;
  * @author Daniel Frey
  * @author Artem Bilan
  */
-@SpringBootTest(properties = "zeromq.consumer.topic='test-topic'")
+@SpringBootTest(properties = { "zeromq.consumer.topic='test-topic'",
+		"logging.level.org.springframework.integration.zeromq=DEBUG" })
 @DirtiesContext
 public class ZeroMqConsumerConfigurationTests {
 
@@ -52,15 +59,21 @@ public class ZeroMqConsumerConfigurationTests {
 
 	private static ZMQ.Socket socket;
 
+	private static ZMonitor socketMonitor;
+
 	private static int bindPort;
 
 	@Autowired
 	Function<Flux<Message<?>>, Mono<Void>> subject;
 
+	@Autowired
+	ZeroMqConsumerTestApplication testApplication;
+
 	@BeforeAll
 	static void setup() {
 		socket = CONTEXT.createSocket(SocketType.SUB);
 		socket.setReceiveTimeOut(1000);
+		socketMonitor = monitor(CONTEXT, socket);
 		bindPort = socket.bindToRandomPort("tcp://*");
 		socket.subscribe("test-topic");
 	}
@@ -72,6 +85,7 @@ public class ZeroMqConsumerConfigurationTests {
 
 	@AfterAll
 	static void tearDown() {
+		socketMonitor.close();
 		socket.close();
 		CONTEXT.close();
 	}
@@ -80,20 +94,64 @@ public class ZeroMqConsumerConfigurationTests {
 	void testMessageHandlerConfiguration() {
 		Message<?> testMessage = MessageBuilder.withPayload("test").setHeader("topic", "test-topic").build();
 
-		await().atMost(Duration.ofSeconds(20))
-			.pollInSameThread()
-			.pollDelay(Duration.ofMillis(100))
-			.untilAsserted(() -> {
-				subject.apply(Flux.just(testMessage)).subscribe();
-				String topic = socket.recvStr();
-				assertThat(topic).isEqualTo("test-topic");
-				assertThat(socket.recvStr()).isEmpty();
-				assertThat(socket.recvStr()).isEqualTo("test");
-			});
+		try {
+			await().atMost(Duration.ofSeconds(20))
+				.pollInSameThread()
+				.pollDelay(Duration.ofMillis(100))
+				.untilAsserted(() -> {
+					subject.apply(Flux.just(testMessage)).subscribe();
+					String topic = socket.recvStr();
+					assertThat(topic).isEqualTo("test-topic");
+					assertThat(socket.recvStr()).isEmpty();
+					assertThat(socket.recvStr()).isEqualTo("test");
+				});
+		}
+		catch (Throwable ex) {
+			throw new AssertionError(diagnostics(), ex);
+		}
+	}
+
+	private String diagnostics() {
+		ZeroMqConsumerTestApplication app = this.testApplication;
+		boolean pubSocketConfigured = app.pubSocketConfigured.getCount() == 0;
+		return """
+				The SUB socket has not received the message.
+				PUB socket configured: %s (on thread: %s)
+				PUB socket events: %s
+				SUB socket events: %s""".formatted(pubSocketConfigured, app.pubSocketThread,
+				pubSocketConfigured ? drainEvents(app.pubSocketMonitor) : "n/a", drainEvents(socketMonitor));
+	}
+
+	private static ZMonitor monitor(ZContext context, ZMQ.Socket socketToMonitor) {
+		return new ZMonitor(context, socketToMonitor).add(ZMonitor.Event.ALL).start();
+	}
+
+	private static List<String> drainEvents(ZMonitor monitor) {
+		List<String> events = new ArrayList<>();
+		ZMonitor.ZEvent event;
+		while ((event = monitor.nextEvent(false)) != null) {
+			events.add(event.toString());
+		}
+		return events;
 	}
 
 	@SpringBootApplication
 	public static class ZeroMqConsumerTestApplication {
+
+		final CountDownLatch pubSocketConfigured = new CountDownLatch(1);
+
+		volatile String pubSocketThread;
+
+		volatile ZMonitor pubSocketMonitor;
+
+		@Bean
+		Consumer<ZMQ.Socket> socketConfigurer(ZContext zContext) {
+			return (pubSocket) -> {
+				this.pubSocketThread = Thread.currentThread().getName();
+				this.pubSocketMonitor = monitor(zContext, pubSocket);
+				this.pubSocketConfigured.countDown();
+			};
+		}
 
 	}
 
