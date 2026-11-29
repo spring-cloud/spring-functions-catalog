@@ -20,7 +20,7 @@ repositories {
 }
 
 ext {
-    springCloudVersion = '2025.1.4'
+    springCloudVersion = '2025.1.5'
     springFunctionsCatalogVersion = '6.0.0'
 }
 
