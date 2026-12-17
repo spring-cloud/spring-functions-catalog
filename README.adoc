@@ -1,3 +1,7 @@
+= _Annoucement_
+
+== _Spring Functions Catalog is no longer maintained and will be archived in February 2027_
+
 = Spring Functions Catalog
 
 In this repository, you will find a collection of components that can meet various data integration use cases and requirements.
